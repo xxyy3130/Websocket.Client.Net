@@ -10,8 +10,6 @@ public sealed class OpenEventArgs(bool isReconnect) : EventArgs
 
 public sealed class MessageEventArgs : EventArgs
 {
-    private string? _text;
-
     internal MessageEventArgs(byte[] data, WebSocketMessageType messageType)
     {
         Data = data;
@@ -28,9 +26,12 @@ public sealed class MessageEventArgs : EventArgs
     public bool IsBinary => MessageType == WebSocketMessageType.Binary;
 
     /// <summary>UTF-8 text, decoded lazily. Throws when this is not a text message.</summary>
-    public string Text => IsText
-        ? _text ??= Encoding.UTF8.GetString(Data.Span)
-        : throw new InvalidOperationException("The message is not text.");
+    public string Text
+    {
+        get => IsText
+            ? field ??= Encoding.UTF8.GetString(Data.Span)
+            : throw new InvalidOperationException("The message is not text.");
+    }
 }
 
 public sealed class ErrorEventArgs(

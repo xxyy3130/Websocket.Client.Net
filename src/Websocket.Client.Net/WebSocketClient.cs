@@ -6,12 +6,14 @@ using System.Text;
 namespace Websocket.Client.Net;
 
 /// <summary>
-/// A dependency-free .NET 8 WebSocket client with event-based messages and automatic reconnect.
+/// A dependency-free .NET 8 and .NET 10 WebSocket client with event-based messages and automatic reconnect.
 /// One receive and one send may run concurrently; concurrent sends are serialized internally.
 /// Event occurrences are dispatched independently and may overlap or complete out of order.
 /// </summary>
 public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 {
+    private static readonly ArrayPool<byte> BufferPool = ArrayPool<byte>.Shared;
+
     private readonly Uri _uri;
     private readonly WebSocketClientOptions _options;
     private readonly Dictionary<string, string> _headers;
@@ -25,13 +27,14 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
     private ClientWebSocket? _socket;
     private CancellationTokenSource? _lifetimeCts;
     private Task? _lifecycleTask;
-    private TaskCompletionSource<bool> _openSignal = NewSignal();
+    private TaskCompletionSource _openSignal = NewSignal();
     private int _state = (int)WebSocketClientState.Disconnected;
     private volatile bool _manualStop;
     private WebSocketCloseStatus _requestedCloseStatus = WebSocketCloseStatus.NormalClosure;
     private string? _requestedCloseReason;
     private int _activeAsyncMessageHandlers;
     private int _disposed;
+    private AsyncMessageHandler? _messageReceivedAsync;
 
     public WebSocketClient(string url, WebSocketClientOptions? options = null)
         : this(new Uri(url ?? throw new ArgumentNullException(nameof(url))), options)
@@ -71,20 +74,19 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
     /// until the returned ValueTask completes. Each message is dispatched independently, so callbacks
     /// may overlap and complete out of order. If OnMessage is also subscribed, its stable copy is still created.
     /// </summary>
-    public AsyncMessageHandler? MessageReceivedAsync { get; set; }
+    public AsyncMessageHandler? MessageReceivedAsync
+    {
+        get => Volatile.Read(ref _messageReceivedAsync);
+        set => Volatile.Write(ref _messageReceivedAsync, value);
+    }
 
     public Uri Uri => _uri;
 
     public WebSocketClientState State => (WebSocketClientState)Volatile.Read(ref _state);
 
-    public bool IsAlive
-    {
-        get
-        {
-            lock (_sync)
-                return State == WebSocketClientState.Open && _socket?.State == WebSocketState.Open;
-        }
-    }
+    public bool IsAlive =>
+        State == WebSocketClientState.Open &&
+        Volatile.Read(ref _socket)?.State == WebSocketState.Open;
 
     /// <summary>Adds or replaces a header for the next connection/reconnection handshake.</summary>
     public void SetHeader(string name, string value)
@@ -237,14 +239,14 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
             : SendSequenceCoreAsync(data, messageType, endOfMessage, cancellationToken);
     }
 
-    public async Task DisconnectAsync(
+    public Task DisconnectAsync(
         WebSocketCloseStatus closeStatus = WebSocketCloseStatus.NormalClosure,
         string? reason = null,
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
         ValidateCloseReason(reason);
-        await StopCoreAsync(closeStatus, reason, cancellationToken).ConfigureAwait(false);
+        return StopCoreAsync(closeStatus, reason, cancellationToken);
     }
 
     /// <summary>Alias for DisconnectAsync.</summary>
@@ -321,7 +323,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
                     reconnectAttempt = 0;
                     reconnectCause = null;
                     SetState(WebSocketClientState.Open);
-                    _openSignal.TrySetResult(true);
+                    _openSignal.TrySetResult();
                     RaiseOpen(wasReconnect);
 
                     var closeInfo = await ReceiveLoopAsync(socket, lifetimeToken).ConfigureAwait(false);
@@ -390,7 +392,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         }
         finally
         {
-            TaskCompletionSource<bool> terminalSignal;
+            TaskCompletionSource terminalSignal;
             List<CancellationTokenSource>? sourcesToDispose = null;
             lock (_sync)
             {
@@ -500,7 +502,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 
     private async Task<CloseInfo> ReceiveLoopAsync(ClientWebSocket socket, CancellationToken cancellationToken)
     {
-        var receiveBuffer = ArrayPool<byte>.Shared.Rent(_options.ReceiveBufferSize);
+        var receiveBuffer = BufferPool.Rent(_options.ReceiveBufferSize);
         PooledMessageBuffer? messageBuffer = null;
 
         try
@@ -531,34 +533,49 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
                         throw new WebSocketMessageTooBigException(_options.MaxMessageSize);
                     }
 
-                    // Transfer this pooled buffer to the callback and immediately rent the next one.
-                    // This keeps the common single-frame path zero-copy without blocking ReceiveAsync.
-                    var nextReceiveBuffer = ArrayPool<byte>.Shared.Rent(_options.ReceiveBufferSize);
-                    var completedMessage = PooledMessageBuffer.TakeOwnership(
+                    receiveBuffer = DispatchSingleFrameMessage(
+                        receiveBuffer,
+                        result.Count,
+                        result.MessageType,
+                        cancellationToken);
+                    continue;
+                }
+
+                if (messageBuffer is null)
+                {
+                    if (result.Count > _maxMessageSize)
+                    {
+                        await TryCloseOutputAsync(
+                            socket,
+                            WebSocketCloseStatus.MessageTooBig,
+                            "Message exceeds configured limit",
+                            cancellationToken).ConfigureAwait(false);
+                        throw new WebSocketMessageTooBigException(_options.MaxMessageSize);
+                    }
+
+                    // The first fragment becomes the reassembly buffer, avoiding one rent and copy.
+                    var nextReceiveBuffer = BufferPool.Rent(_options.ReceiveBufferSize);
+                    messageBuffer = PooledMessageBuffer.TakeOwnership(
                         receiveBuffer,
                         result.Count,
                         _maxMessageSize);
                     receiveBuffer = nextReceiveBuffer;
-                    DispatchMessage(completedMessage, result.MessageType, cancellationToken);
-                    continue;
                 }
-
-                messageBuffer ??= new PooledMessageBuffer(
-                    Math.Min(_options.ReceiveBufferSize, _maxMessageSize),
-                    _maxMessageSize);
-
-                try
+                else
                 {
-                    messageBuffer.Append(receiveBuffer.AsSpan(0, result.Count));
-                }
-                catch (WebSocketMessageTooBigException)
-                {
-                    await TryCloseOutputAsync(
-                        socket,
-                        WebSocketCloseStatus.MessageTooBig,
-                        "Message exceeds configured limit",
-                        cancellationToken).ConfigureAwait(false);
-                    throw;
+                    try
+                    {
+                        messageBuffer.Append(receiveBuffer.AsSpan(0, result.Count));
+                    }
+                    catch (WebSocketMessageTooBigException)
+                    {
+                        await TryCloseOutputAsync(
+                            socket,
+                            WebSocketCloseStatus.MessageTooBig,
+                            "Message exceeds configured limit",
+                            cancellationToken).ConfigureAwait(false);
+                        throw;
+                    }
                 }
 
                 if (!result.EndOfMessage)
@@ -566,7 +583,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 
                 var reassembledMessage = messageBuffer;
                 messageBuffer = null;
-                DispatchMessage(reassembledMessage, result.MessageType, cancellationToken);
+                DispatchFragmentedMessage(reassembledMessage, result.MessageType, cancellationToken);
             }
 
             throw new OperationCanceledException(cancellationToken);
@@ -574,45 +591,77 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         finally
         {
             messageBuffer?.Dispose();
-            ArrayPool<byte>.Shared.Return(receiveBuffer);
+            BufferPool.Return(receiveBuffer);
         }
     }
 
-    private void DispatchMessage(
-        PooledMessageBuffer message,
+    private byte[] DispatchSingleFrameMessage(
+        byte[] buffer,
+        int length,
         WebSocketMessageType messageType,
         CancellationToken cancellationToken)
     {
         var asyncHandler = MessageReceivedAsync;
-        var eventHandler = OnMessage;
-        var messageOwnershipTransferred = false;
+        QueueMessageEvent(buffer.AsMemory(0, length), messageType);
 
+        if (asyncHandler is null)
+            return buffer;
+
+        // Only zero-copy callbacks need to retain the current receive buffer.
+        var nextReceiveBuffer = BufferPool.Rent(_options.ReceiveBufferSize);
+        QueueAsyncMessageHandler(asyncHandler, buffer, length, messageType, cancellationToken);
+        return nextReceiveBuffer;
+    }
+
+    private void DispatchFragmentedMessage(
+        PooledMessageBuffer message,
+        WebSocketMessageType messageType,
+        CancellationToken cancellationToken)
+    {
         try
         {
-            if (eventHandler is not null)
-            {
-                // OnMessage data may be retained indefinitely, so it owns a stable copy.
-                var args = new MessageEventArgs(message.WrittenMemory.ToArray(), messageType);
-                QueueUserEvent(eventHandler, args, "OnMessage handler");
-            }
+            var asyncHandler = MessageReceivedAsync;
+            QueueMessageEvent(message.WrittenMemory, messageType);
+            if (asyncHandler is null)
+                return;
 
-            if (asyncHandler is not null)
-            {
-                QueueAsyncMessageHandler(asyncHandler, message, messageType, cancellationToken);
-                messageOwnershipTransferred = true;
-            }
+            var buffer = message.DetachBuffer(out var length);
+            QueueAsyncMessageHandler(asyncHandler, buffer, length, messageType, cancellationToken);
         }
         finally
         {
-            if (!messageOwnershipTransferred)
-                message.Dispose();
+            message.Dispose();
+        }
+    }
+
+    private void QueueMessageEvent(ReadOnlyMemory<byte> message, WebSocketMessageType messageType)
+    {
+        var handler = OnMessage;
+        if (handler is not null)
+        {
+            // Event consumers may retain data indefinitely, so the event owns a stable copy.
+            QueueUserEvent(
+                handler,
+                new MessageEventArgs(message.ToArray(), messageType),
+                "OnMessage handler");
         }
     }
 
     private async ValueTask SendTextCoreAsync(string text, CancellationToken cancellationToken)
     {
-        var maximumLength = Encoding.UTF8.GetMaxByteCount(text.Length);
-        var buffer = ArrayPool<byte>.Shared.Rent(maximumLength);
+        if (text.Length == 0)
+        {
+            await SendCoreAsync(
+                ReadOnlyMemory<byte>.Empty,
+                WebSocketMessageType.Text,
+                endOfMessage: true,
+                cancellationToken).ConfigureAwait(false);
+            return;
+        }
+
+        // An exact-sized pool bucket avoids retaining up to 3x the required memory for common ASCII text.
+        var byteCount = Encoding.UTF8.GetByteCount(text);
+        var buffer = BufferPool.Rent(byteCount);
         try
         {
             var length = Encoding.UTF8.GetBytes(text.AsSpan(), buffer.AsSpan());
@@ -624,7 +673,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            BufferPool.Return(buffer);
         }
     }
 
@@ -865,19 +914,18 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         if (handler is null)
             return;
 
-        var workItem = new ErrorEventWorkItem(
-            this,
-            handler,
-            new ErrorEventArgs(exception, operation, willReconnect));
         ThreadPool.UnsafeQueueUserWorkItem(
-            static item => item.Client.InvokeErrorHandler(item.Handler, item.Args),
-            workItem,
+            new ErrorEventWorkItem(
+                this,
+                handler,
+                new ErrorEventArgs(exception, operation, willReconnect)),
             preferLocal: false);
     }
 
     private void QueueAsyncMessageHandler(
         AsyncMessageHandler handler,
-        PooledMessageBuffer message,
+        byte[] buffer,
+        int length,
         WebSocketMessageType messageType,
         CancellationToken cancellationToken)
     {
@@ -885,19 +933,17 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         var workItem = new AsyncMessageWorkItem(
             this,
             handler,
-            message,
+            buffer,
+            length,
             messageType,
             cancellationToken);
 
-        if (ThreadPool.UnsafeQueueUserWorkItem(
-            static item => _ = item.Client.InvokeAsyncMessageHandlerAsync(item),
-            workItem,
-            preferLocal: false))
+        if (ThreadPool.UnsafeQueueUserWorkItem(workItem, preferLocal: false))
         {
             return;
         }
 
-        message.Dispose();
+        workItem.ReturnBuffer();
         ReleaseAsyncMessageHandler();
         RaiseError(
             new InvalidOperationException("Unable to queue MessageReceivedAsync handler."),
@@ -905,31 +951,65 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
             willReconnect: false);
     }
 
-    private async Task InvokeAsyncMessageHandlerAsync(AsyncMessageWorkItem workItem)
+    private void InvokeAsyncMessageHandler(AsyncMessageWorkItem workItem)
     {
-        using (workItem.Message)
+        var completionPending = false;
+        try
         {
-            try
+            var operation = workItem.Handler(
+                this,
+                workItem.Message,
+                workItem.MessageType,
+                workItem.CancellationToken);
+
+            if (!operation.IsCompletedSuccessfully)
             {
-                await workItem.Handler(
-                    this,
-                    workItem.Message.WrittenMemory,
-                    workItem.MessageType,
-                    workItem.CancellationToken).ConfigureAwait(false);
+                completionPending = true;
+                AwaitAsyncMessageHandler(operation, workItem);
+                return;
             }
-            catch (OperationCanceledException) when (workItem.CancellationToken.IsCancellationRequested)
-            {
-                // Canceling the connection lifetime is a normal callback termination path.
-            }
-            catch (Exception exception)
-            {
-                RaiseError(exception, "MessageReceivedAsync handler", willReconnect: false);
-            }
-            finally
-            {
-                ReleaseAsyncMessageHandler();
-            }
+
+            operation.GetAwaiter().GetResult();
         }
+        catch (OperationCanceledException) when (workItem.CancellationToken.IsCancellationRequested)
+        {
+            // Canceling the connection lifetime is a normal callback termination path.
+        }
+        catch (Exception exception)
+        {
+            RaiseError(exception, "MessageReceivedAsync handler", willReconnect: false);
+        }
+        finally
+        {
+            if (!completionPending)
+                CompleteAsyncMessageHandler(workItem);
+        }
+    }
+
+    private async void AwaitAsyncMessageHandler(ValueTask operation, AsyncMessageWorkItem workItem)
+    {
+        try
+        {
+            await operation.ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (workItem.CancellationToken.IsCancellationRequested)
+        {
+            // Canceling the connection lifetime is a normal callback termination path.
+        }
+        catch (Exception exception)
+        {
+            RaiseError(exception, "MessageReceivedAsync handler", willReconnect: false);
+        }
+        finally
+        {
+            CompleteAsyncMessageHandler(workItem);
+        }
+    }
+
+    private void CompleteAsyncMessageHandler(AsyncMessageWorkItem workItem)
+    {
+        workItem.ReturnBuffer();
+        ReleaseAsyncMessageHandler();
     }
 
     private void ReleaseAsyncMessageHandler()
@@ -960,10 +1040,8 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         string operation)
         where TEventArgs : EventArgs
     {
-        var workItem = new EventWorkItem<TEventArgs>(this, handler, args, operation);
         ThreadPool.UnsafeQueueUserWorkItem(
-            static item => item.Client.InvokeUserEvent(item.Handler, item.Args, item.Operation),
-            workItem,
+            new EventWorkItem<TEventArgs>(this, handler, args, operation),
             preferLocal: false);
     }
 
@@ -1014,9 +1092,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 
     private ClientWebSocket GetOpenSocket()
     {
-        ClientWebSocket? socket;
-        lock (_sync)
-            socket = _socket;
+        var socket = Volatile.Read(ref _socket);
 
         return socket is not null && socket.State == WebSocketState.Open
             ? socket
@@ -1066,7 +1142,7 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 
     private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-    private static TaskCompletionSource<bool> NewSignal() =>
+    private static TaskCompletionSource NewSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     public void Dispose()
@@ -1093,36 +1169,58 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
         string? Reason,
         bool WasClean);
 
-    private readonly record struct EventWorkItem<TEventArgs>(
-        WebSocketClient Client,
-        EventHandler<TEventArgs> Handler,
-        TEventArgs Args,
-        string Operation)
-        where TEventArgs : EventArgs;
+    private sealed class EventWorkItem<TEventArgs>(
+        WebSocketClient client,
+        EventHandler<TEventArgs> handler,
+        TEventArgs args,
+        string operation) : IThreadPoolWorkItem
+        where TEventArgs : EventArgs
+    {
+        void IThreadPoolWorkItem.Execute() => client.InvokeUserEvent(handler, args, operation);
+    }
 
-    private readonly record struct ErrorEventWorkItem(
-        WebSocketClient Client,
-        EventHandler<ErrorEventArgs> Handler,
-        ErrorEventArgs Args);
+    private sealed class ErrorEventWorkItem(
+        WebSocketClient client,
+        EventHandler<ErrorEventArgs> handler,
+        ErrorEventArgs args) : IThreadPoolWorkItem
+    {
+        void IThreadPoolWorkItem.Execute() => client.InvokeErrorHandler(handler, args);
+    }
 
-    private readonly record struct AsyncMessageWorkItem(
-        WebSocketClient Client,
-        AsyncMessageHandler Handler,
-        PooledMessageBuffer Message,
-        WebSocketMessageType MessageType,
-        CancellationToken CancellationToken);
+    private sealed class AsyncMessageWorkItem(
+        WebSocketClient client,
+        AsyncMessageHandler handler,
+        byte[] buffer,
+        int length,
+        WebSocketMessageType messageType,
+        CancellationToken cancellationToken) : IThreadPoolWorkItem
+    {
+        private byte[]? _buffer = buffer;
+
+        public AsyncMessageHandler Handler { get; } = handler;
+
+        public ReadOnlyMemory<byte> Message =>
+            (_buffer ?? throw new ObjectDisposedException(nameof(AsyncMessageWorkItem))).AsMemory(0, length);
+
+        public WebSocketMessageType MessageType { get; } = messageType;
+
+        public CancellationToken CancellationToken { get; } = cancellationToken;
+
+        void IThreadPoolWorkItem.Execute() => client.InvokeAsyncMessageHandler(this);
+
+        public void ReturnBuffer()
+        {
+            var rentedBuffer = Interlocked.Exchange(ref _buffer, null);
+            if (rentedBuffer is not null)
+                BufferPool.Return(rentedBuffer);
+        }
+    }
 
     private sealed class PooledMessageBuffer : IDisposable
     {
         private readonly int _maximumLength;
         private byte[]? _buffer;
         private int _length;
-
-        public PooledMessageBuffer(int initialLength, int maximumLength)
-        {
-            _maximumLength = maximumLength;
-            _buffer = ArrayPool<byte>.Shared.Rent(initialLength);
-        }
 
         private PooledMessageBuffer(byte[] buffer, int length, int maximumLength)
         {
@@ -1138,6 +1236,15 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 
         public ReadOnlyMemory<byte> WrittenMemory =>
             (_buffer ?? throw new ObjectDisposedException(nameof(PooledMessageBuffer))).AsMemory(0, _length);
+
+        public byte[] DetachBuffer(out int length)
+        {
+            var buffer = Interlocked.Exchange(ref _buffer, null)
+                ?? throw new ObjectDisposedException(nameof(PooledMessageBuffer));
+            length = _length;
+            _length = 0;
+            return buffer;
+        }
 
         public void Append(ReadOnlySpan<byte> source)
         {
@@ -1158,17 +1265,17 @@ public sealed class WebSocketClient : IDisposable, IAsyncDisposable
 
             var doubled = (long)current.Length * 2;
             var newLength = (int)Math.Min(_maximumLength, Math.Max(requiredLength, doubled));
-            var replacement = ArrayPool<byte>.Shared.Rent(newLength);
+            var replacement = BufferPool.Rent(newLength);
             current.AsSpan(0, _length).CopyTo(replacement);
             _buffer = replacement;
-            ArrayPool<byte>.Shared.Return(current);
+            BufferPool.Return(current);
         }
 
         public void Dispose()
         {
             var buffer = Interlocked.Exchange(ref _buffer, null);
             if (buffer is not null)
-                ArrayPool<byte>.Shared.Return(buffer);
+                BufferPool.Return(buffer);
         }
     }
 }

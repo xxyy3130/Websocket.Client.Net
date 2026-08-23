@@ -1,16 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+    <LangVersion>14.0</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <PackageId>Websocket.Client.Net</PackageId>
-    <Version>0.0.2</Version>
+    <Version>0.0.3</Version>
     <Authors>Websocket.Client.Net contributors</Authors>
-    <Description>A high-performance, dependency-free WebSocket client for .NET 8.</Description>
-    <PackageTags>websocket;client;wss;reconnect;net8</PackageTags>
+    <Description>A high-performance, dependency-free WebSocket client for .NET 8 and .NET 10.</Description>
+    <PackageTags>websocket;client;wss;reconnect;net8;net10</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>AGPL-3.0-only</PackageLicenseExpression>
     <PackageProjectUrl>https://github.com/xxyy3130/Websocket.Client.Net</PackageProjectUrl>
