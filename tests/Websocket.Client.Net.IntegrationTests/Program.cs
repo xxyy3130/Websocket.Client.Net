@@ -11,8 +11,9 @@ using Websocket.Client.Net;
 
 if (args.Contains("--dispatch-only", StringComparer.Ordinal))
 {
+    await TestReceiveBufferReuseCoreAsync();
     await TestConcurrentDispatchCoreAsync();
-    Console.WriteLine("Concurrent dispatch core test passed.");
+    Console.WriteLine("Receive dispatch core tests passed.");
     return;
 }
 
@@ -22,6 +23,7 @@ Console.WriteLine("Test server started.");
 
 await TestEventsHeadersCookiesAndConcurrentSendAsync(server.BaseUri);
 await TestConcurrentMessageDispatchAsync(server.BaseUri);
+await TestFragmentedZeroCopyReceiveAsync(server.BaseUri);
 await TestSendErrorHandlerCanDisposeAsync(server.BaseUri);
 await TestAutomaticReconnectAsync(server);
 await TestConnectFromCloseEventAsync(server);
@@ -29,6 +31,38 @@ await TestConnectCancellationAsync(server.BaseUri);
 await TestConcurrentConnectCancellationIsolationAsync(server);
 await TestDisconnectCancellationAsync(server.BaseUri);
 Console.WriteLine("All Websocket.Client.Net integration tests passed.");
+
+static async Task TestReceiveBufferReuseCoreAsync()
+{
+    await using var client = new WebSocketClient("ws://127.0.0.1:1", new WebSocketClientOptions
+    {
+        AutoReconnect = false
+    });
+
+    var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+    client.OnMessage += (_, e) => received.TrySetResult(e.Text);
+
+    var dispatch = typeof(WebSocketClient).GetMethod(
+        "DispatchSingleFrameMessage",
+        BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("DispatchSingleFrameMessage was not found.");
+    var bytes = "buffer-reuse"u8;
+    var rented = ArrayPool<byte>.Shared.Rent(bytes.Length);
+    bytes.CopyTo(rented);
+
+    var nextBuffer = (byte[])(dispatch.Invoke(
+        client,
+        [rented, bytes.Length, WebSocketMessageType.Text, CancellationToken.None])
+        ?? throw new InvalidOperationException("Dispatch did not return a receive buffer."));
+
+    Assert(ReferenceEquals(nextBuffer, rented),
+        "OnMessage-only dispatch must reuse the receive buffer instead of renting another one.");
+    Array.Clear(nextBuffer, 0, bytes.Length);
+    ArrayPool<byte>.Shared.Return(nextBuffer);
+
+    Assert(await received.Task.WaitAsync(TimeSpan.FromSeconds(10)) == "buffer-reuse",
+        "OnMessage must retain a stable copy after the receive buffer is reused.");
+}
 
 static async Task TestConcurrentDispatchCoreAsync()
 {
@@ -75,22 +109,23 @@ static async Task TestConcurrentDispatchCoreAsync()
             eventHandlersDone.TrySetResult(true);
     };
 
-    var clientType = typeof(WebSocketClient);
-    var pooledMessageType = clientType.GetNestedType("PooledMessageBuffer", BindingFlags.NonPublic)
-        ?? throw new InvalidOperationException("PooledMessageBuffer was not found.");
-    var takeOwnership = pooledMessageType.GetMethod("TakeOwnership", BindingFlags.Public | BindingFlags.Static)
-        ?? throw new InvalidOperationException("TakeOwnership was not found.");
-    var dispatchMessage = clientType.GetMethod("DispatchMessage", BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? throw new InvalidOperationException("DispatchMessage was not found.");
+    var dispatch = typeof(WebSocketClient).GetMethod(
+        "DispatchSingleFrameMessage",
+        BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("DispatchSingleFrameMessage was not found.");
 
     foreach (var text in new[] { "concurrent-1", "concurrent-2" })
     {
         var bytes = Encoding.UTF8.GetBytes(text);
         var rented = ArrayPool<byte>.Shared.Rent(bytes.Length);
         bytes.CopyTo(rented, 0);
-        var owner = takeOwnership.Invoke(null, [rented, bytes.Length, 1024])
-            ?? throw new InvalidOperationException("Unable to create pooled message owner.");
-        dispatchMessage.Invoke(client, [owner, WebSocketMessageType.Text, CancellationToken.None]);
+        var nextBuffer = (byte[])(dispatch.Invoke(
+            client,
+            [rented, bytes.Length, WebSocketMessageType.Text, CancellationToken.None])
+            ?? throw new InvalidOperationException("Dispatch did not return a receive buffer."));
+        Assert(!ReferenceEquals(nextBuffer, rented),
+            "Zero-copy concurrent dispatch must retain the message buffer until its callback completes.");
+        ArrayPool<byte>.Shared.Return(nextBuffer);
     }
 
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -250,6 +285,43 @@ static async Task TestConcurrentMessageDispatchAsync(Uri baseUri)
 
     releaseHandlers.TrySetResult(true);
     await Task.WhenAll(asyncHandlersDone.Task, eventHandlersDone.Task).WaitAsync(timeout.Token);
+    await client.DisconnectAsync(cancellationToken: timeout.Token);
+}
+
+static async Task TestFragmentedZeroCopyReceiveAsync(Uri baseUri)
+{
+    await using var client = new WebSocketClient(new Uri(baseUri, "/echo"), new WebSocketClientOptions
+    {
+        AutoReconnect = false,
+        ConnectTimeout = TimeSpan.FromSeconds(3)
+    });
+
+    client.SetHeader("X-Test", "header-value");
+    client.SetCookie("session", "cookie-value");
+
+    var first = Enumerable.Range(0, 10_000).Select(static value => (byte)value).ToArray();
+    var second = Enumerable.Range(10_000, 10_000).Select(static value => (byte)value).ToArray();
+    var expected = new byte[first.Length + second.Length];
+    first.CopyTo(expected, 0);
+    second.CopyTo(expected, first.Length);
+    var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    client.MessageReceivedAsync = (_, message, type, _) =>
+    {
+        Assert(type == WebSocketMessageType.Binary, "Fragmented callback must receive a binary message.");
+        Assert(message.Span.SequenceEqual(expected), "Fragmented zero-copy receive must preserve every byte.");
+        received.TrySetResult();
+        return ValueTask.CompletedTask;
+    };
+
+    var firstSegment = new BufferSegment(first);
+    var lastSegment = firstSegment.Append(second);
+    var sequence = new ReadOnlySequence<byte>(firstSegment, 0, lastSegment, lastSegment.Memory.Length);
+
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    await client.ConnectAsync(timeout.Token);
+    await client.SendAsync(sequence, cancellationToken: timeout.Token);
+    await received.Task.WaitAsync(timeout.Token);
     await client.DisconnectAsync(cancellationToken: timeout.Token);
 }
 
