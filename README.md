@@ -1,6 +1,6 @@
 # Websocket.Client.Net
 
-A native WebSocket client library for .NET 8. It uses only the BCL `ClientWebSocket` with no third-party runtime dependencies, and provides built-in support for `ws://`, `wss://`, headers, cookies, event notifications, and automatic reconnection.
+A native WebSocket client library for .NET 8 and .NET 10. It uses only the BCL `ClientWebSocket` with no third-party runtime dependencies, and provides built-in support for `ws://`, `wss://`, headers, cookies, event notifications, and automatic reconnection.
 
 ## Quick Start
 
