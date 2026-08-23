@@ -17,19 +17,19 @@ ws.SetHeader("X-Client", "Websocket.Client.Net.Sample");
 ws.SetCookie("session", "replace-me");
 
 ws.OnOpen += (_, e) =>
-    Console.WriteLine(e.IsReconnect ? "重新连接成功" : "连接成功");
+    Console.WriteLine(e.IsReconnect ? "Reconnected" : "Connected");
 
 ws.OnMessage += (_, e) =>
-    Console.WriteLine(e.IsText ? $"收到文本: {e.Text}" : $"收到二进制: {e.Data.Length} bytes");
+    Console.WriteLine(e.IsText ? $"Text received: {e.Text}" : $"Binary received: {e.Data.Length} bytes");
 
 ws.OnError += (_, e) =>
-    Console.WriteLine($"{e.Operation} 错误: {e.Message}; 将重连: {e.WillReconnect}");
+    Console.WriteLine($"{e.Operation} error: {e.Message}; will reconnect: {e.WillReconnect}");
 
 ws.OnClose += (_, e) =>
-    Console.WriteLine($"连接关闭: {e.Code}, {e.Reason}; 将重连: {e.WillReconnect}");
+    Console.WriteLine($"Connection closed: {e.Code}, {e.Reason}; will reconnect: {e.WillReconnect}");
 
 ws.OnReconnecting += (_, e) =>
-    Console.WriteLine($"{e.Delay.TotalMilliseconds:N0}ms 后执行第 {e.Attempt} 次重连");
+    Console.WriteLine($"Reconnect attempt {e.Attempt} starts in {e.Delay.TotalMilliseconds:N0} ms");
 
 using var shutdown = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
@@ -39,7 +39,7 @@ Console.CancelKeyPress += (_, e) =>
 };
 
 await ws.ConnectAsync(shutdown.Token);
-await ws.SendAsync("hello from .NET 8", shutdown.Token);
+await ws.SendAsync("hello from Websocket.Client.Net", shutdown.Token);
 
 try
 {
