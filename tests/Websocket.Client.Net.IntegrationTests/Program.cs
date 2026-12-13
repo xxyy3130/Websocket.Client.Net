@@ -21,9 +21,21 @@ Console.WriteLine("Starting the in-process WebSocket test server...");
 await using var server = new LocalWebSocketServer();
 Console.WriteLine("Test server started.");
 
+if (args.Contains("--benchmark", StringComparer.Ordinal))
+{
+    await LoopbackBenchmark.RunAsync(server.BaseUri);
+    return;
+}
+
 await TestEventsHeadersCookiesAndConcurrentSendAsync(server.BaseUri);
 await TestConcurrentMessageDispatchAsync(server.BaseUri);
 await TestFragmentedZeroCopyReceiveAsync(server.BaseUri);
+await TestSequenceBoundariesAsync(server.BaseUri);
+await TestReceiveLimitAsync(server.BaseUri);
+await TestSynchronousConnectAsync(server.BaseUri);
+await TestMulticastAsync(server.BaseUri);
+await TestBlockedCloseAsync();
+await TestConcurrentDisconnectAsync(server);
 await TestSendErrorHandlerCanDisposeAsync(server.BaseUri);
 await TestAutomaticReconnectAsync(server);
 await TestConnectFromCloseEventAsync(server);
@@ -43,9 +55,9 @@ static async Task TestReceiveBufferReuseCoreAsync()
     client.OnMessage += (_, e) => received.TrySetResult(e.Text);
 
     var dispatch = typeof(WebSocketClient).GetMethod(
-        "DispatchSingleFrameMessage",
+        "DispatchMessage",
         BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? throw new InvalidOperationException("DispatchSingleFrameMessage was not found.");
+        ?? throw new InvalidOperationException("DispatchMessage was not found.");
     var bytes = "buffer-reuse"u8;
     var rented = ArrayPool<byte>.Shared.Rent(bytes.Length);
     bytes.CopyTo(rented);
@@ -110,9 +122,9 @@ static async Task TestConcurrentDispatchCoreAsync()
     };
 
     var dispatch = typeof(WebSocketClient).GetMethod(
-        "DispatchSingleFrameMessage",
+        "DispatchMessage",
         BindingFlags.Instance | BindingFlags.NonPublic)
-        ?? throw new InvalidOperationException("DispatchSingleFrameMessage was not found.");
+        ?? throw new InvalidOperationException("DispatchMessage was not found.");
 
     foreach (var text in new[] { "concurrent-1", "concurrent-2" })
     {
@@ -314,15 +326,151 @@ static async Task TestFragmentedZeroCopyReceiveAsync(Uri baseUri)
         return ValueTask.CompletedTask;
     };
 
-    var firstSegment = new BufferSegment(first);
-    var lastSegment = firstSegment.Append(second);
-    var sequence = new ReadOnlySequence<byte>(firstSegment, 0, lastSegment, lastSegment.Memory.Length);
-
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
     await client.ConnectAsync(timeout.Token);
-    await client.SendAsync(sequence, cancellationToken: timeout.Token);
+    await client.SendAsync(first, endOfMessage: false, cancellationToken: timeout.Token);
+    await client.SendAsync(second, cancellationToken: timeout.Token);
     await received.Task.WaitAsync(timeout.Token);
     await client.DisconnectAsync(cancellationToken: timeout.Token);
+}
+
+static async Task TestSequenceBoundariesAsync(Uri baseUri)
+{
+    await using var client = new WebSocketClient(new Uri(baseUri, "/plain"));
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var token = timeout.Token;
+    var echo = new TaskCompletionSource<MessageEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+    client.OnMessage += (_, e) => echo.TrySetResult(e);
+    await client.ConnectAsync(token);
+    foreach (var size in new[] { 0, 1, 65536, 65537 })
+    {
+        var bytes = new byte[size];
+        new Random(size).NextBytes(bytes);
+        var first = new BufferSegment(ReadOnlyMemory<byte>.Empty);
+        var last = first.Append(bytes.AsMemory(0, size / 2)).Append(ReadOnlyMemory<byte>.Empty)
+            .Append(bytes.AsMemory(size / 2)).Append(ReadOnlyMemory<byte>.Empty);
+        var sequence = new ReadOnlySequence<byte>(first, 0, last, 0);
+        echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await client.SendAsync(sequence, cancellationToken: token);
+        var binary = await echo.Task.WaitAsync(token);
+        Assert(binary.IsBinary && binary.Data.Span.SequenceEqual(bytes), $"Incorrect {size}-byte echo.");
+    }
+    echo = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    var start = new BufferSegment("ab"u8.ToArray());
+    var end = start.Append("cd"u8.ToArray());
+    await client.SendAsync(new ReadOnlySequence<byte>(start, 0, end, 2), WebSocketMessageType.Text, false, token);
+    await client.SendAsync("ef", token);
+    Assert((await echo.Task.WaitAsync(token)).Text == "abcdef", "Sequence must honor endOfMessage=false.");
+}
+
+static async Task TestReceiveLimitAsync(Uri baseUri)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var token = timeout.Token;
+    foreach (var fragmented in new[] { false, true })
+    {
+        await using var client = new WebSocketClient(new Uri(baseUri, "/plain"),
+            new WebSocketClientOptions { ReceiveBufferSize = 256, MaxMessageSize = 256, AutoReconnect = false });
+        var echo = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var error = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+        client.OnMessage += (_, e) => echo.TrySetResult(e.Text);
+        client.OnError += (_, e) => error.TrySetResult(e.Exception);
+        await client.ConnectAsync(token);
+        var full = new string('a', 256);
+        await client.SendAsync(Encoding.UTF8.GetBytes(full), WebSocketMessageType.Text, false, token);
+        await client.SendAsync(string.Empty, token);
+        Assert(await echo.Task.WaitAsync(token) == full, "Limit must allow an empty final fragment.");
+        if (fragmented)
+            await client.SendAsync(Encoding.UTF8.GetBytes(full), WebSocketMessageType.Text, false, token);
+        await client.SendAsync(fragmented ? "x" : full + "x", token);
+        Assert(await error.Task.WaitAsync(token) is WebSocketMessageTooBigException { MaximumBytes: 256 },
+            "Oversized messages must report the configured limit.");
+    }
+}
+
+static async Task TestSynchronousConnectAsync(Uri baseUri)
+{
+    await using var client = new WebSocketClient(new Uri(baseUri, "/plain"));
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    await Task.Run(() =>
+    {
+        var previous = SynchronizationContext.Current;
+        var blocked = new NonPumpingContext();
+        SynchronizationContext.SetSynchronizationContext(blocked);
+        try
+        {
+            client.Connect(timeout.Token);
+            Assert(client.IsAlive, "Connect must work without pumping the caller's context.");
+            client.Close();
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+            blocked.Resume();
+        }
+    }).WaitAsync(timeout.Token);
+}
+
+static async Task TestMulticastAsync(Uri baseUri)
+{
+    await using var client = new WebSocketClient(new Uri(baseUri, "/plain"));
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var token = timeout.Token;
+    var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var error = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
+    client.OnError += (_, e) => error.TrySetResult(e.Exception);
+    client.MessageReceivedAsync += async (_, data, _, _) =>
+    {
+        await release.Task.WaitAsync(token);
+        Assert(data.Span.SequenceEqual("hello"u8), "First callback lost its payload.");
+        throw new InvalidOperationException("first callback");
+    };
+    client.MessageReceivedAsync += (_, _, _, _) =>
+    {
+        release.TrySetResult();
+        return ValueTask.CompletedTask;
+    };
+    await client.ConnectAsync(token);
+    await client.SendAsync("hello", token);
+    Assert((await error.Task.WaitAsync(token)).Message == "first callback",
+        "Exceptions from earlier multicast subscribers must be observed.");
+}
+
+static async Task TestBlockedCloseAsync()
+{
+    await using var server = new LocalWebSocketServer();
+    await using var client = new WebSocketClient(new Uri(server.BaseUri, "/hold"),
+        new WebSocketClientOptions { CloseTimeout = TimeSpan.FromMilliseconds(100) });
+    await client.ConnectAsync();
+    var gate = (SemaphoreSlim)typeof(WebSocketClient)
+        .GetField("_sendGate", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(client)!;
+    await gate.WaitAsync();
+    try
+    {
+        await client.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Assert(client.State == WebSocketClientState.Disconnected, "Close timeout must include send gate wait.");
+    }
+    finally
+    {
+        gate.Release();
+    }
+}
+
+static async Task TestConcurrentDisconnectAsync(LocalWebSocketServer server)
+{
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var token = timeout.Token;
+    await using var client = new WebSocketClient(new Uri(server.BaseUri, "/delayed-close"));
+    var closed = new TaskCompletionSource<CloseEventArgs>(TaskCreationOptions.RunContinuationsAsynchronously);
+    client.OnClose += (_, e) => closed.TrySetResult(e);
+    await client.ConnectAsync(token);
+    var first = client.DisconnectAsync(reason: "first", cancellationToken: token);
+    await server.CloseReceived.Task.WaitAsync(token);
+    var second = client.DisconnectAsync(reason: "second", cancellationToken: token);
+    server.AllowClose.TrySetResult();
+    await Task.WhenAll(first, second).WaitAsync(token);
+    Assert(await closed.Task.WaitAsync(token) is { WasClean: true, Reason: "first" },
+        "A second disconnect must preserve the pending close handshake.");
 }
 
 static async Task TestSendErrorHandlerCanDisposeAsync(Uri baseUri)
@@ -495,6 +643,16 @@ static void Assert(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
+internal sealed class NonPumpingContext : SynchronizationContext
+{
+    private readonly TaskCompletionSource _resumed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public override void Post(SendOrPostCallback d, object? state) =>
+        _ = _resumed.Task.ContinueWith(_ => d(state), TaskScheduler.Default);
+
+    public void Resume() => _resumed.TrySetResult();
+}
+
 internal sealed class LocalWebSocketServer : IAsyncDisposable
 {
     private static readonly byte[] WebSocketMagic =
@@ -523,6 +681,9 @@ internal sealed class LocalWebSocketServer : IAsyncDisposable
     public int DelayedHandshakeConnections => Volatile.Read(ref _delayedHandshakeConnections);
 
     public int RestartConnections => Volatile.Read(ref _restartConnections);
+
+    public TaskCompletionSource CloseReceived { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public TaskCompletionSource AllowClose { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private async Task AcceptLoopAsync()
     {
@@ -590,7 +751,23 @@ internal sealed class LocalWebSocketServer : IAsyncDisposable
                 $"Sec-WebSocket-Accept: {accept}\r\n\r\n");
             await stream.WriteAsync(response, cancellationToken).ConfigureAwait(false);
 
-            if (path == "/echo")
+            if (path == "/delayed-close")
+            {
+                var close = await ReadFrameAsync(stream, cancellationToken);
+                CloseReceived.TrySetResult();
+                await AllowClose.Task.WaitAsync(cancellationToken);
+                await WriteFrameAsync(stream, 8, close.Payload, cancellationToken);
+                return;
+            }
+
+            if (path == "/benchmark")
+            {
+                using var socket = WebSocket.CreateFromStream(stream, true, null, Timeout.InfiniteTimeSpan);
+                await LoopbackBenchmark.EchoAsync(socket, cancellationToken);
+                return;
+            }
+
+            if (path is "/echo" or "/plain")
             {
                 await EchoAsync(stream, cancellationToken).ConfigureAwait(false);
                 return;
