@@ -75,7 +75,8 @@ public sealed class WebSocketClientOptions
     {
         if (allowInfinite && value == Timeout.InfiniteTimeSpan)
             return;
-        if ((allowZero && value == TimeSpan.Zero) || value > TimeSpan.Zero)
+        if ((allowZero ? value >= TimeSpan.Zero : value > TimeSpan.Zero) &&
+            value <= TimeSpan.FromMilliseconds(uint.MaxValue - 1))
             return;
 
         throw new ArgumentOutOfRangeException(name);

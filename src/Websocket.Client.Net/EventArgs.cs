@@ -81,7 +81,7 @@ public sealed class ReconnectingEventArgs(
 }
 
 /// <summary>
-/// Concurrent allocation-free receive callback. The message memory is valid only until the returned
+/// Concurrent pooled receive callback. The message memory is valid only until the returned
 /// ValueTask completes. Separate invocations may overlap and complete out of order.
 /// </summary>
 public delegate ValueTask AsyncMessageHandler(

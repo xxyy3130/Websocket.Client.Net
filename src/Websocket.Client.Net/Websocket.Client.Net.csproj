@@ -8,7 +8,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <PackageId>Websocket.Client.Net</PackageId>
-    <Version>0.0.3</Version>
+    <Version>0.0.4</Version>
     <Authors>Websocket.Client.Net contributors</Authors>
     <Description>A high-performance, dependency-free WebSocket client for .NET 8 and .NET 10.</Description>
     <PackageTags>websocket;client;wss;reconnect;net8;net10</PackageTags>
